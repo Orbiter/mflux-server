@@ -17,6 +17,7 @@ import math
 from contextlib import contextmanager, ExitStack
 from dataclasses import asdict
 from importlib.metadata import version as package_version
+import tempfile
 from tempfile import TemporaryDirectory
 import mlx.core as mx
 from mlx.core import metal as metal_compat
@@ -1261,6 +1262,462 @@ def redirect_to_index():
 def serve_index():
     return send_file(os.path.join(apppath, 'clients/web-ui/index.html'))
 
+# ---------------------------------------------------------------------------
+# OpenAI-compatible endpoints
+# ---------------------------------------------------------------------------
+
+# Internal test client for HTTP calls on the same app (zero network overhead).
+_oai_client = app.test_client()
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _oai_parse_size(size: str) -> tuple[int, int]:
+    """Parse an OpenAI-style ``widthxheight`` string."""
+    if not size or 'x' not in str(size):
+        return 1024, 1024
+    parts = str(size).split('x')
+    return int(parts[0]), int(parts[1])
+
+
+def _oai_b64_image_from_task(task_id: str) -> str:
+    """Fetch a completed task's image as base64 and delete it from the queue."""
+    resp = _oai_client.get(f'/api/image?task_id={task_id}&base64=true&delete=true')
+    if resp.status_code != 200:
+        raise RuntimeError(f'Failed to get image for task {task_id}: {resp.status_code}')
+    return resp.get_data(as_text=True)
+
+
+def _oai_error(msg: str, code: str) -> tuple[dict, int]:
+    return ({"error": {"message": msg, "type": "server_error", "code": code}}, 500)
+
+
+def _oai_poll_task(task_id: str) -> dict:
+    """Poll /api/status until the task completes or times out."""
+    deadline = time.monotonic() + 14400
+    while time.monotonic() < deadline:
+        resp = _oai_client.get(f'/api/status?task_id={task_id}')
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f'Failed to get status for task {task_id}: {resp.status_code}'
+            )
+        status = resp.get_json()
+        if status['status'] == 'done':
+            return status
+        if status['status'] == 'error':
+            raise RuntimeError(status.get('error', 'Unknown error'))
+        time.sleep(0.1)
+    raise RuntimeError(f'Task {task_id} timed out after {timeout}s')
+
+
+def _oai_submit_task(body: dict, model_name: str) -> str:
+    """Submit a generation request and return the task_id."""
+    resp = _oai_client.post(
+        '/api/generate',
+        json=body,
+        content_type='application/json',
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f'Generate failed: {resp.status_code} {resp.get_data(as_text=True)}')
+    return resp.get_json()['task_id']
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/images/generations
+# ---------------------------------------------------------------------------
+
+@app.route('/v1/images/generations', methods=['POST'])
+def openai_images_generations():
+    """Text-to-image (and img2img) endpoint, OpenAI-compatible."""
+
+    if not request.is_json:
+        return jsonify({"error": {"message": "Request must be JSON", "type": "invalid_request_error", "code": "invalid_json"}}), 400
+
+    data = request.json
+    if 'prompt' not in data:
+        return jsonify({"error": {"message": "Missing required parameter 'prompt'", "type": "invalid_request_error", "code": "missing_required_parameter"}}), 400
+
+    # Resolve model
+    req_model = data.get('model')
+    if req_model and req_model not in MODEL_REGISTRY:
+        return jsonify({"error": {"message": f"Unknown model '{req_model}'", "type": "invalid_request_error", "code": "invalid_parameter_error"}}), 400
+    model_name = req_model if req_model else model
+
+    n = max(1, int(data.get('n', 1)))
+    response_format = data.get('response_format', 'b64_json')
+    width, height = _oai_parse_size(data.get('size', '1024x1024'))
+
+    # Build server API request body
+    gen = {
+        'prompt': str(data['prompt']),
+        'width': width,
+        'height': height,
+        'format': 'PNG',
+        'quality': 85,
+    }
+    if data.get('seed') is not None:
+        gen['seed'] = str(data['seed'])
+    if data.get('steps') is not None:
+        gen['steps'] = int(data['steps'])
+    if data.get('guidance') is not None:
+        gen['guidance'] = float(data['guidance'])
+    if 'negative_prompt' in data:
+        gen['negative_prompt'] = str(data['negative_prompt'])
+    if data.get('scheduler') is not None:
+        gen['scheduler'] = str(data['scheduler'])
+
+    # Decode init_image (img2img) — store as base64 for JSON serialization
+    init_image_raw = data.get('init_image')
+    if init_image_raw:
+        try:
+            s = init_image_raw
+            if isinstance(s, str) and ',' in s:
+                s = s.split(',', 1)[1]
+            raw = base64.b64decode(s)
+            with Image.open(io.BytesIO(raw)) as src:
+                src.load()
+                img = ImageOps.exif_transpose(src).copy()
+            buf = io.BytesIO()
+            img.save(buf, format='PNG')
+            gen['init_image'] = base64.b64encode(buf.getvalue()).decode('utf-8')
+        except Exception as exc:
+            return jsonify({"error": {"message": f"Failed to decode init_image: {exc}", "type": "invalid_request_error", "code": "invalid_parameter_error"}}), 400
+
+    # Decode mask_image (inpainting) — store as base64 for JSON serialization
+    mask_image_raw = data.get('mask_image')
+    if mask_image_raw:
+        try:
+            s = mask_image_raw
+            if isinstance(s, str) and ',' in s:
+                s = s.split(',', 1)[1]
+            raw = base64.b64decode(s)
+            with Image.open(io.BytesIO(raw)) as src:
+                src.load()
+                img = src.copy()
+            buf = io.BytesIO()
+            img.save(buf, format='PNG')
+            gen['mask_image'] = base64.b64encode(buf.getvalue()).decode('utf-8')
+        except Exception as exc:
+            return jsonify({"error": {"message": f"Failed to decode mask_image: {exc}", "type": "invalid_request_error", "code": "invalid_parameter_error"}}), 400
+
+    # Extra fields
+    for key in ('preset', 'strict_caption_validation', 'output_resolution'):
+        if key in data:
+            gen[key] = data[key]
+
+    # Queue n tasks
+    task_ids: List[str] = []
+    for i in range(n):
+        try:
+            if i > 0 and data.get('seed') is None:
+                gen['seed'] = str(int(time.time()) + i)
+            task_id = _oai_submit_task(gen, model_name)
+            task_ids.append(task_id)
+        except RuntimeError as exc:
+            # Clean up already-submitted tasks
+            for tid in task_ids:
+                _oai_client.get(f'/api/cancel?task_id={tid}')
+            return jsonify({"error": {"message": str(exc), "type": "server_error", "code": "generation_failed"}}), 500
+
+    created = int(time.time())
+
+    # Poll all tasks
+    results: list[dict] = []
+    for tid in task_ids:
+        try:
+            _oai_poll_task(tid)
+            b64 = _oai_b64_image_from_task(tid)
+            results.append({"b64_json": b64})
+        except RuntimeError as exc:
+            return jsonify({"error": {"message": str(exc), "type": "server_error", "code": "generation_failed"}}), 500
+
+    data_out = [{"b64_json": r["b64_json"]} for r in results]
+    return jsonify({"created": created, "data": data_out})
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/images/edits
+# ---------------------------------------------------------------------------
+
+@app.route('/v1/images/edits', methods=['POST'])
+def openai_images_edits():
+    """Image edit endpoint (multipart/form-data), OpenAI-compatible."""
+
+    # Some clients send the field as 'image[]' (array name); accept both forms.
+    image_key = 'image' if 'image' in request.files else 'image[]'
+    if image_key not in request.files:
+        return jsonify({"error": {"message": "Missing required parameter 'image'", "type": "invalid_request_error", "code": "missing_required_parameter"}}), 400
+
+    image_file = request.files[image_key]
+    mask_file = request.files.get('mask')
+    prompt = request.form.get('prompt')
+    if not prompt:
+        return jsonify({"error": {"message": "Missing required parameter 'prompt'", "type": "invalid_request_error", "code": "missing_required_parameter"}}), 400
+
+    n = max(1, int(request.form.get('n', 1)))
+    response_format = request.form.get('response_format', 'b64_json')
+    req_model = request.form.get('model')
+    if req_model and req_model not in MODEL_REGISTRY:
+        return jsonify({"error": {"message": f"Unknown model '{req_model}'", "type": "invalid_request_error", "code": "invalid_parameter_error"}}), 400
+    model_name = req_model if req_model else model
+    width, height = _oai_parse_size(request.form.get('size', '1024x1024'))
+
+    # Save uploaded files to temp paths
+    tmp_files: List[str] = []
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as tmp:
+            image_file.save(tmp.name)
+            tmp_files.append(tmp.name)
+            init_image_path = tmp.name
+        if mask_file:
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as tmp:
+                mask_file.save(tmp.name)
+                tmp_files.append(tmp.name)
+    except Exception as exc:
+        for path in tmp_files:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return jsonify({"error": {"message": f"Failed to process uploaded files: {exc}", "type": "server_error", "code": "file_upload_error"}}), 500
+
+    try:
+        # Decode init image
+        with Image.open(init_image_path) as src:
+            src.load()
+            init_img = ImageOps.exif_transpose(src).copy()
+        # Decode mask image
+        mask_img = None
+        if mask_file:
+            with Image.open(tmp_files[-1]) as src:
+                src.load()
+                mask_img = src.copy()
+    except Exception as exc:
+        for path in tmp_files:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return jsonify({"error": {"message": f"Failed to decode images: {exc}", "type": "server_error", "code": "file_upload_error"}}), 500
+
+    # Build server API request body
+    # init_image must be base64 (the server API expects a string, not PIL Image)
+    buf = io.BytesIO()
+    init_img.save(buf, format='PNG')
+    init_image_b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
+
+    gen = {
+        'prompt': prompt,
+        'width': width,
+        'height': height,
+        'format': 'PNG',
+        'quality': 85,
+        'init_image': init_image_b64,
+    }
+    if mask_img:
+        buf2 = io.BytesIO()
+        mask_img.save(buf2, format='PNG')
+        gen['mask_image'] = base64.b64encode(buf2.getvalue()).decode('utf-8')
+    if request.form.get('seed'):
+        gen['seed'] = str(request.form['seed'])
+    if request.form.get('steps'):
+        gen['steps'] = int(request.form['steps'])
+    if request.form.get('guidance'):
+        gen['guidance'] = float(request.form['guidance'])
+    if request.form.get('negative_prompt'):
+        gen['negative_prompt'] = str(request.form['negative_prompt'])
+
+    task_ids: List[str] = []
+    try:
+        for i in range(n):
+            if i > 0 and not request.form.get('seed'):
+                gen['seed'] = str(int(time.time()) + i)
+            task_id = _oai_submit_task(gen, model_name)
+            task_ids.append(task_id)
+    except RuntimeError as exc:
+        for path in tmp_files:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        for tid in task_ids:
+            _oai_client.get(f'/api/cancel?task_id={tid}')
+        return jsonify({"error": {"message": str(exc), "type": "server_error", "code": "generation_failed"}}), 500
+
+    created = int(time.time())
+
+    # Clean up temp files before polling
+    for path in tmp_files:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    # Poll all tasks
+    results: list[dict] = []
+    for tid in task_ids:
+        try:
+            _oai_poll_task(tid)
+            b64 = _oai_b64_image_from_task(tid)
+            results.append({"b64_json": b64})
+        except RuntimeError as exc:
+            return jsonify({"error": {"message": str(exc), "type": "server_error", "code": "generation_failed"}}), 500
+
+    data_out = [{"b64_json": r["b64_json"]} for r in results]
+    return jsonify({"created": created, "data": data_out})
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/images/variations
+# ---------------------------------------------------------------------------
+
+@app.route('/v1/images/variations', methods=['POST'])
+def openai_images_variations():
+    """Image variation endpoint (multipart/form-data), OpenAI-compatible."""
+
+    image_key = 'image' if 'image' in request.files else 'image[]'
+    if image_key not in request.files:
+        return jsonify({"error": {"message": "Missing required parameter 'image'", "type": "invalid_request_error", "code": "missing_required_parameter"}}), 400
+
+    image_file = request.files[image_key]
+    n = max(1, int(request.form.get('n', 1)))
+    response_format = request.form.get('response_format', 'b64_json')
+    req_model = request.form.get('model')
+    if req_model and req_model not in MODEL_REGISTRY:
+        return jsonify({"error": {"message": f"Unknown model '{req_model}'", "type": "invalid_request_error", "code": "invalid_parameter_error"}}), 400
+    model_name = req_model if req_model else model
+    width, height = _oai_parse_size(request.form.get('size', '1024x1024'))
+
+    tmp_files: List[str] = []
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as tmp:
+            image_file.save(tmp.name)
+            tmp_files.append(tmp.name)
+    except Exception as exc:
+        for path in tmp_files:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return jsonify({"error": {"message": f"Failed to process uploaded file: {exc}", "type": "server_error", "code": "file_upload_error"}}), 500
+
+    try:
+        with Image.open(tmp_files[0]) as src:
+            src.load()
+            init_img = ImageOps.exif_transpose(src).copy()
+    except Exception as exc:
+        for path in tmp_files:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return jsonify({"error": {"message": f"Failed to decode image: {exc}", "type": "server_error", "code": "file_upload_error"}}), 500
+
+    buf = io.BytesIO()
+    init_img.save(buf, format='PNG')
+    init_image_b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
+
+    gen = {
+        'prompt': 'A beautiful landscape',
+        'width': width,
+        'height': height,
+        'format': 'PNG',
+        'quality': 85,
+        'init_image': init_image_b64,
+    }
+    if request.form.get('seed'):
+        gen['seed'] = str(request.form['seed'])
+    if request.form.get('steps'):
+        gen['steps'] = int(request.form['steps'])
+    if request.form.get('guidance'):
+        gen['guidance'] = float(request.form['guidance'])
+
+    task_ids: List[str] = []
+    try:
+        for i in range(n):
+            if i > 0 and not request.form.get('seed'):
+                gen['seed'] = str(int(time.time()) + i)
+            task_id = _oai_submit_task(gen, model_name)
+            task_ids.append(task_id)
+    except RuntimeError as exc:
+        for path in tmp_files:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        for tid in task_ids:
+            _oai_client.get(f'/api/cancel?task_id={tid}')
+        return jsonify({"error": {"message": str(exc), "type": "server_error", "code": "generation_failed"}}), 500
+
+    created = int(time.time())
+
+    for path in tmp_files:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    results: list[dict] = []
+    for tid in task_ids:
+        try:
+            _oai_poll_task(tid)
+            b64 = _oai_b64_image_from_task(tid)
+            results.append({"b64_json": b64})
+        except RuntimeError as exc:
+            return jsonify({"error": {"message": str(exc), "type": "server_error", "code": "generation_failed"}}), 500
+
+    data_out = [{"b64_json": r["b64_json"]} for r in results]
+    return jsonify({"created": created, "data": data_out})
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/models
+# ---------------------------------------------------------------------------
+
+@app.route('/v1/models', methods=['GET'])
+def openai_models_list():
+    """List available models (OpenAI format)."""
+
+    models_list = []
+    with model_lock:
+        for name in MODEL_REGISTRY:
+            models_list.append({
+                "id": name,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "mflux",
+            })
+    return jsonify({"object": "list", "data": models_list})
+
+
+@app.route('/v1/models/<model_name>', methods=['GET'])
+def openai_model_detail(model_name):
+    """Get details for a specific model (OpenAI format)."""
+
+    with model_lock:
+        if model_name not in MODEL_REGISTRY:
+            return jsonify({
+                "error": {
+                    "message": f"Model '{model_name}' not found",
+                    "type": "invalid_request_error",
+                    "code": "invalid_parameter_error",
+                }
+            }), 404
+        caps = capabilities(model_name, MODEL_REGISTRY[model_name])
+    return jsonify({
+        "id": model_name,
+        "object": "model",
+        "created": int(time.time()),
+        "owned_by": "mflux",
+        "capabilities": caps,
+    })
+
+# ---------------------------------------------------------------------------
+# End of OpenAI-compatible endpoints
+# ---------------------------------------------------------------------------
+
+
 def build_argument_parser():
     parser = argparse.ArgumentParser(description='Start a server to generate images with mflux.')
     parser.add_argument('--model', type=str, default=DEFAULT_MODEL, help='Registered model, saved directory or HF repository.')
@@ -1288,6 +1745,7 @@ def build_argument_parser():
     parser.add_argument('--flux2-optimizations', action=argparse.BooleanOptionalAction, default=True,
                         help='Reuse FLUX.2 Klein 4B predictors and bounded encoder caches (default: enabled)')
     return parser
+
 
 def main():
     parser = build_argument_parser()

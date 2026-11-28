@@ -830,6 +830,11 @@ This returns the jpeg binary and removes the image from the production queue.
 
 There are more API endpoints to list the queue and delete entries from the queue, see swagger documentation for details.
 
+The server also exposes an OpenAI-compatible API at the `/v1` prefix with
+`/v1/images/generations`, `/v1/images/edits`, `/v1/images/variations`, and
+`/v1/models` endpoints that accept and return the same JSON structure as
+OpenAI's official endpoints. See the OpenAI-compatible API section below.
+
 ## Python client (quick example)
 
 Here are three functions which implement a client endpoint for the image generation process as shown above with curl:
@@ -898,6 +903,107 @@ def generate_image(mfluxendpoint, prompt, width=1280, height=720, steps=None):
     print("Time taken: ", stopt - startt, " seconds")
     image = Image.open(BytesIO(imageb))
     return image
+```
+
+## OpenAI-compatible API
+
+The server exposes an OpenAI-compatible image generation API at the `/v1` prefix.
+These endpoints accept and return the same JSON structure that the official
+OpenAI image generation endpoints expect, making it trivial to swap the server
+in place of `api.openai.com`.
+
+### Supported endpoints
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/v1/images/generations` | Text-to-image and img2img |
+| `POST` | `/v1/images/edits` | Image edit with source + optional mask (multipart) |
+| `POST` | `/v1/images/variations` | Image variation (img2img, no prompt) |
+| `GET` | `/v1/models` | List models |
+| `GET` | `/v1/models/<model_name>` | Model details |
+
+### Response format
+
+Success responses return a JSON object matching the OpenAI schema:
+
+```json
+{
+  "created": 1700000000,
+  "data": [
+    { "b64_json": "iVBORw0KGgo..." },
+    { "b64_json": "iVBORw0KGgo..." }
+  ]
+}
+```
+
+Errors return:
+
+```json
+{
+  "error": {
+    "message": "description",
+    "type": "server_error",
+    "code": "generation_failed"
+  }
+}
+```
+
+### Quick example (Python)
+
+```python
+import requests
+from PIL import Image
+from io import BytesIO
+
+endpoint = "http://localhost:4030"
+
+# Text-to-image
+response = requests.post(f"{endpoint}/v1/images/generations", json={
+    "model": "flux-3-image-klein",
+    "prompt": "A cat sitting on a windowsill in the rain",
+    "size": "1024x1024",
+    "n": 1,
+    "response_format": "b64_json",
+    "seed": 42,
+})
+response.raise_for_status()
+data = response.json()
+img = Image.open(BytesIO(bytes.fromhex(data["data"][0]["b64_json"])))
+# or decode directly:
+import base64
+img = Image.open(BytesIO(base64.b64decode(data["data"][0]["b64_json"])))
+
+# Image-to-image (img2img)
+with open("input.png", "rb") as f:
+    init_b64 = base64.b64encode(f.read()).decode()
+
+response = requests.post(f"{endpoint}/v1/images/generations", json={
+    "model": "flux-3-image-klein",
+    "prompt": "A cat on a sunny balcony",
+    "init_image": init_b64,
+    "size": "1024x1024",
+    "n": 1,
+    "response_format": "b64_json",
+})
+response.raise_for_status()
+
+# List models
+response = requests.get(f"{endpoint}/v1/models")
+print(response.json())
+```
+
+### Quick example (cURL)
+
+```sh
+curl -X POST http://localhost:4030/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "A futuristic city at sunset",
+    "size": "1024x1024",
+    "n": 1,
+    "response_format": "b64_json",
+    "seed": 42
+  }'
 ```
 
 ## Dependency check
